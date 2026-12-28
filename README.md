@@ -12,6 +12,12 @@
 
 This package contains a **high-performance, columnar, in-memory storage engine** that supports fast querying, update and iteration with zero-allocations and bitmap indexing.
 
+For the original design and experiments:
+
+- [Building a Columnar, In-Memory Store for Modern Hardware](https://kelindar.dev/posts/2021/06/building-column/)
+- [Benchmarking Columnar Store Concurrency](https://kelindar.dev/posts/2021/09/benchmark-column/)
+- [Toying with Columnar K/V Store](https://kelindar.dev/posts/2021/09/columnar-kv/)
+
 ## Features
 
 - Optimized, cache-friendly **columnar data layout** that minimizes cache-misses.
