@@ -76,6 +76,29 @@ func (p *txnPool) releasePage(buffer *commit.Buffer) {
 
 // --------------------------- Transaction ----------------------------
 
+// insertBatch holds a transaction's row reservations under the collection lock.
+// The commit log alone cannot distinguish a reserved row from a failed insert
+// or an insert replayed from a snapshot.
+type insertBatch struct {
+	rows []uint32
+}
+
+type insertBatches map[*insertBatch]struct{}
+
+// prune drops deleted reservations before the collection lock is released.
+// A later insert may reuse a slot while the original query is still running.
+func (active insertBatches) prune(fill bitmap.Bitmap) {
+	for batch := range active {
+		kept := batch.rows[:0]
+		for _, idx := range batch.rows {
+			if fill.Contains(idx) {
+				kept = append(kept, idx)
+			}
+		}
+		batch.rows = kept
+	}
+}
+
 // Txn represents a transaction which supports filtering and projection.
 type Txn struct {
 	cursor  uint32           // The current cursor
@@ -87,6 +110,7 @@ type Txn struct {
 	columns []columnCache    // The column mapping
 	logger  commit.Logger    // The optional commit logger
 	reader  *commit.Reader   // The commit reader to re-use
+	inserts *insertBatch     // Rows reserved by this transaction
 }
 
 // Index returns the current index
@@ -365,12 +389,12 @@ func (txn *Txn) Insert(fn func(Row) error) (uint32, error) {
 func (txn *Txn) insert(fn func(Row) error, expireAt int64) (uint32, error) {
 
 	// At a new index, add the insertion marker
-	idx := txn.owner.next()
+	idx := txn.owner.next(txn)
 	txn.bufferFor(rowColumn).PutOperation(commit.Insert, idx)
 
 	// If there was an error during insertion, free the index so it can be re-used
 	if err := txn.QueryAt(idx, fn); err != nil {
-		txn.owner.free(idx)
+		txn.owner.free(idx, txn)
 		return idx, err
 	}
 
@@ -494,11 +518,25 @@ func (txn *Txn) DeleteKey(key string) error {
 
 // --------------------------- Commit & Rollback ----------------------------
 
+// endInserts releases the reservation list under the collection lock.
+func (txn *Txn) endInserts() {
+	if txn.inserts != nil {
+		delete(txn.owner.active, txn.inserts)
+		txn.inserts.rows = txn.inserts.rows[:0]
+	}
+}
+
 // Rollback empties the pending update and delete queues and does not apply any of
 // the pending updates/deletes. This operation can be called several times for
 // a transaction in order to perform partial rollbacks.
 func (txn *Txn) rollback() {
 	txn.owner.lock.Lock()
+	if txn.inserts != nil {
+		for _, idx := range txn.inserts.rows {
+			txn.owner.fill.Remove(idx)
+		}
+		txn.endInserts()
+	}
 	atomic.StoreUint64(&txn.owner.count, uint64(txn.owner.fill.Count()))
 	txn.owner.lock.Unlock()
 
@@ -592,13 +630,19 @@ func (txn *Txn) commitUpdates(chunk commit.Chunk) (updated bool) {
 func (txn *Txn) commitMarkers(chunk commit.Chunk, fill bitmap.Bitmap, buffer *commit.Buffer) {
 	txn.reader.Range(buffer, chunk, func(r *commit.Reader) {
 		txn.owner.lock.Lock()
+		txn.endInserts()
+		deleted := false
 		for r.Next() {
 			switch r.Type {
 			case commit.Insert:
 				txn.owner.fill.Set(r.Index())
 			case commit.Delete:
 				txn.owner.fill.Remove(r.Index())
+				deleted = true
 			}
+		}
+		if deleted {
+			txn.owner.active.prune(txn.owner.fill)
 		}
 		txn.owner.lock.Unlock()
 	})

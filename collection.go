@@ -26,10 +26,11 @@ const (
 type Collection struct {
 	count   uint64             // The current count of elements
 	txns    *txnPool           // The transaction pool
-	lock    sync.RWMutex       // The mutex to guard the fill-list
+	lock    sync.RWMutex       // The mutex to guard the fill-list and reservations
 	slock   *smutex.SMutex128  // The sharded mutex for the collection
 	cols    columns            // The map of columns
 	fill    bitmap.Bitmap      // The fill-list
+	active  insertBatches      // Outstanding insert reservations
 	opts    Options            // The options configured
 	logger  commit.Logger      // The commit logger for CDC
 	record  *commit.Log        // The commit logger for snapshot
@@ -74,6 +75,7 @@ func NewCollection(opts ...Options) *Collection {
 		opts:   options,
 		slock:  new(smutex.SMutex128),
 		fill:   make(bitmap.Bitmap, 0, options.Capacity>>6),
+		active: make(insertBatches),
 		logger: options.Writer,
 		cancel: cancel,
 	}
@@ -85,21 +87,36 @@ func NewCollection(opts ...Options) *Collection {
 }
 
 // next finds the next free index in the collection, atomically.
-func (c *Collection) next() uint32 {
+func (c *Collection) next(txn *Txn) uint32 {
 	c.lock.Lock()
 	idx := c.findFreeIndex(atomic.AddUint64(&c.count, 1))
 	c.fill.Set(idx)
+	if txn.inserts == nil {
+		txn.inserts = new(insertBatch)
+	}
+	if len(txn.inserts.rows) == 0 {
+		c.active[txn.inserts] = struct{}{}
+	}
+	txn.inserts.rows = append(txn.inserts.rows, idx)
 	c.lock.Unlock()
 	return idx
 }
 
 // free marks the index as free, atomically.
-func (c *Collection) free(idx uint32) {
+func (c *Collection) free(idx uint32, txn *Txn) {
 	c.lock.Lock()
-	c.fill.Remove(idx)
-	atomic.StoreUint64(&c.count, uint64(c.fill.Count()))
-	c.lock.Unlock()
-	return
+	defer c.lock.Unlock()
+	// Usually the most recent reservation, unless the callback nested inserts.
+	rows := txn.inserts.rows
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i] == idx {
+			rows[i] = rows[len(rows)-1]
+			txn.inserts.rows = rows[:len(rows)-1]
+			c.fill.Remove(idx)
+			atomic.StoreUint64(&c.count, uint64(c.fill.Count()))
+			return
+		}
+	}
 }
 
 // findFreeIndex finds a free index for insertion
