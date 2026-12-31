@@ -80,20 +80,40 @@ func (p *txnPool) releasePage(buffer *commit.Buffer) {
 // The commit log alone cannot distinguish a reserved row from a failed insert
 // or an insert replayed from a snapshot.
 type insertBatch struct {
-	rows []uint32
+	rows      []uint32
+	displaced map[uint32]int // Deleted reservations whose inserts can still commit
 }
 
 type insertBatches map[*insertBatch]struct{}
 
-// prune drops deleted reservations before the collection lock is released.
-// A later insert may reuse a slot while the original query is still running.
-func (active insertBatches) prune(fill bitmap.Bitmap) {
+// prune drops rollback ownership for slots deleted or reclaimed by a commit.
+// Keep displaced inserts separate from failed callbacks, as only the former
+// may reclaim a reused slot when their transaction eventually commits.
+func (active insertBatches) prune(fill bitmap.Bitmap, writer *insertBatch, reclaimed map[uint32]bool) {
+	if _, ok := active[writer]; ok && len(active) == 1 {
+		return
+	}
 	for batch := range active {
-		kept := batch.rows[:0]
-		for _, idx := range batch.rows {
-			if fill.Contains(idx) {
-				kept = append(kept, idx)
+		if batch == writer {
+			continue
+		}
+		// Avoid rewriting the unaffected prefix on ordinary deletes.
+		start := 0
+		if reclaimed == nil {
+			for start < len(batch.rows) && fill.Contains(batch.rows[start]) {
+				start++
 			}
+		}
+		kept := batch.rows[:start]
+		for _, idx := range batch.rows[start:] {
+			if fill.Contains(idx) && (reclaimed == nil || !reclaimed[idx]) {
+				kept = append(kept, idx)
+				continue
+			}
+			if batch.displaced == nil {
+				batch.displaced = make(map[uint32]int)
+			}
+			batch.displaced[idx]++
 		}
 		batch.rows = kept
 	}
@@ -523,6 +543,7 @@ func (txn *Txn) endInserts() {
 	if txn.inserts != nil {
 		delete(txn.owner.active, txn.inserts)
 		txn.inserts.rows = txn.inserts.rows[:0]
+		txn.inserts.displaced = nil
 	}
 }
 
@@ -559,14 +580,15 @@ func (txn *Txn) commit() {
 
 	// Grow the size of the fill list
 	markers, changedRows := txn.findMarkers()
-	if last, ok := txn.dirty.Max(); ok {
+	last, ok := txn.dirty.Max()
+	if ok {
 		txn.commitCapacity(commit.Chunk(last))
 	}
 
 	// Commit chunk by chunk to reduce lock contentions
-	txn.rangeWrite(func(commitID uint64, chunk commit.Chunk, fill bitmap.Bitmap) {
+	txn.rangeWrite(func(commitID uint64, chunk commit.Chunk, _ bitmap.Bitmap) {
 		if changedRows {
-			txn.commitMarkers(chunk, fill, markers)
+			txn.commitMarkers(chunk, markers, chunk == commit.Chunk(last))
 		}
 
 		// Attemp to update, if nothing was changed we're done
@@ -627,22 +649,32 @@ func (txn *Txn) commitUpdates(chunk commit.Chunk) (updated bool) {
 }
 
 // commitMarkers commits inserts and deletes to the collection.
-func (txn *Txn) commitMarkers(chunk commit.Chunk, fill bitmap.Bitmap, buffer *commit.Buffer) {
+func (txn *Txn) commitMarkers(chunk commit.Chunk, buffer *commit.Buffer, last bool) {
 	txn.reader.Range(buffer, chunk, func(r *commit.Reader) {
 		txn.owner.lock.Lock()
-		txn.endInserts()
+		var displaced map[uint32]int
+		if txn.inserts != nil {
+			displaced = txn.inserts.displaced
+		}
+		var reclaimed map[uint32]bool
 		deleted := false
 		for r.Next() {
 			switch r.Type {
 			case commit.Insert:
 				txn.owner.fill.Set(r.Index())
+				if displaced != nil && displaced[r.Index()] > 0 {
+					if reclaimed == nil {
+						reclaimed = make(map[uint32]bool)
+					}
+					reclaimed[r.Index()] = true
+				}
 			case commit.Delete:
 				txn.owner.fill.Remove(r.Index())
 				deleted = true
 			}
 		}
-		if deleted {
-			txn.owner.active.prune(txn.owner.fill)
+		if deleted || reclaimed != nil {
+			txn.owner.active.prune(txn.owner.fill, txn.inserts, reclaimed)
 		}
 		txn.owner.lock.Unlock()
 	})
@@ -656,6 +688,10 @@ func (txn *Txn) commitMarkers(chunk commit.Chunk, fill bitmap.Bitmap, buffer *co
 	})
 
 	txn.owner.lock.Lock()
+	// Keep later chunks registered while earlier chunks are committing.
+	if last {
+		txn.endInserts()
+	}
 	atomic.StoreUint64(&txn.owner.count, uint64(txn.owner.fill.Count()))
 	txn.owner.lock.Unlock()
 }

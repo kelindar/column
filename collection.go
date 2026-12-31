@@ -117,6 +117,11 @@ func (c *Collection) free(idx uint32, txn *Txn) {
 			return
 		}
 	}
+	// A delete can displace the slot before a failed callback releases it.
+	// Cancel only this callback, not a prior successful insert at the same slot.
+	if txn.inserts.displaced[idx] > 0 {
+		txn.inserts.displaced[idx]--
+	}
 }
 
 // findFreeIndex finds a free index for insertion

@@ -886,6 +886,66 @@ func TestRollbackKeyedInsert(t *testing.T) {
 	assert.Error(t, col.QueryKey("new", insert))
 }
 
+func TestRollbackAfterEarlierInsertCommits(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	assert.NoError(t, col.CreateColumn("key", ForKey()))
+	assert.NoError(t, col.CreateColumn("value", ForString()))
+	write := func(value string) func(Row) error {
+		return func(r Row) error {
+			r.SetString("value", value)
+			return nil
+		}
+	}
+
+	abort := fmt.Errorf("abort later insert")
+	assert.Equal(t, abort, col.Query(func(later *Txn) error {
+		assert.NoError(t, col.Query(func(earlier *Txn) error {
+			assert.NoError(t, earlier.InsertKey("A", write("first")))
+			assert.True(t, col.DeleteAt(0))
+			// Reserve the same slot before the earlier insert commits.
+			return later.InsertKey("C", write("later"))
+		}))
+		return abort
+	}))
+
+	assert.Equal(t, 1, col.Count())
+	assert.NoError(t, col.InsertKey("D", write("next")))
+	assert.NoError(t, col.QueryKey("A", func(r Row) error {
+		key, _ := r.Key()
+		value, _ := r.String("value")
+		assert.Equal(t, "A", key)
+		assert.Equal(t, "first", value)
+		return nil
+	}))
+}
+
+func TestRollbackAfterDisplacedCallback(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	noop := func(Row) error { return nil }
+	abort := fmt.Errorf("abort later insert")
+	assert.Equal(t, abort, col.Query(func(later *Txn) error {
+		assert.NoError(t, col.Query(func(earlier *Txn) error {
+			idx, err := earlier.Insert(noop)
+			assert.NoError(t, err)
+			assert.True(t, col.DeleteAt(idx))
+
+			// Force a delete between a second callback failing and free.
+			assert.Equal(t, idx, col.next(earlier))
+			earlier.bufferFor(rowColumn).PutOperation(commit.Insert, idx)
+			assert.True(t, col.DeleteAt(idx))
+			reused, err := later.Insert(noop)
+			assert.Equal(t, idx, reused)
+			col.free(idx, earlier)
+			return err
+		}))
+		return abort
+	}))
+	// The failed callback must not cancel the first successful insert.
+	assert.Equal(t, 1, col.Count())
+}
+
 func TestUnkeyedInsert(t *testing.T) {
 	col := NewCollection()
 	assert.NoError(t, col.CreateColumn("key", ForKey()))
