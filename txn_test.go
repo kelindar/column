@@ -801,6 +801,151 @@ func TestRollbackInsert(t *testing.T) {
 	assert.Equal(t, 1, col.Count())
 }
 
+// Regression for #108: the row callbacks succeed, but the query fails later.
+func TestRollbackBatchInsert(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	abort := fmt.Errorf("abort query")
+	insert := func(txn *Txn) error {
+		for i := 0; i < 20; i++ {
+			if _, err := txn.Insert(func(Row) error { return nil }); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	assert.NoError(t, col.Query(insert))
+	assert.Equal(t, 20, col.Count())
+	assert.Equal(t, abort, col.Query(func(txn *Txn) error {
+		assert.True(t, txn.DeleteAt(0))
+		assert.NoError(t, insert(txn))
+		return abort
+	}))
+
+	assert.Equal(t, 20, col.Count())
+	assert.NoError(t, col.Query(func(txn *Txn) error {
+		assert.Equal(t, 20, txn.Count())
+		return txn.Range(func(idx uint32) {
+			assert.Less(t, idx, uint32(20))
+		})
+	}))
+	idx, err := col.Insert(func(Row) error { return nil })
+	assert.NoError(t, err)
+	assert.Equal(t, uint32(20), idx)
+}
+
+func TestRollbackReusedInsert(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		col := NewCollection()
+		defer col.Close()
+		abort := fmt.Errorf("abort query")
+		assert.Equal(t, abort, col.Query(func(txn *Txn) error {
+			idx, err := txn.Insert(func(Row) error {
+				if failed {
+					return abort
+				}
+				return nil
+			})
+			if failed {
+				assert.Equal(t, abort, err)
+			} else {
+				assert.NoError(t, err)
+				assert.True(t, col.DeleteAt(idx))
+			}
+
+			// A separate query commits a row in the released slot.
+			reused, err := col.Insert(func(Row) error { return nil })
+			assert.NoError(t, err)
+			assert.Equal(t, idx, reused)
+			_, err = txn.Insert(func(Row) error { return nil })
+			assert.NoError(t, err)
+			return abort
+		}))
+		assert.Equal(t, 1, col.Count())
+		assert.True(t, col.DeleteAt(0))
+	}
+}
+
+func TestRollbackKeyedInsert(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	assert.NoError(t, col.CreateColumn("key", ForKey()))
+	insert := func(Row) error { return nil }
+	abort := fmt.Errorf("abort query")
+	assert.NoError(t, col.InsertKey("original", insert))
+	assert.Equal(t, abort, col.Query(func(txn *Txn) error {
+		assert.NoError(t, txn.InsertKey("inserted", insert))
+		assert.NoError(t, txn.UpsertKey("new", insert))
+		assert.NoError(t, txn.UpsertKey("original", insert))
+		return abort
+	}))
+	assert.Equal(t, 1, col.Count())
+	assert.NoError(t, col.QueryKey("original", insert))
+	assert.Error(t, col.QueryKey("inserted", insert))
+	assert.Error(t, col.QueryKey("new", insert))
+}
+
+func TestRollbackAfterEarlierInsertCommits(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	assert.NoError(t, col.CreateColumn("key", ForKey()))
+	assert.NoError(t, col.CreateColumn("value", ForString()))
+	write := func(value string) func(Row) error {
+		return func(r Row) error {
+			r.SetString("value", value)
+			return nil
+		}
+	}
+
+	abort := fmt.Errorf("abort later insert")
+	assert.Equal(t, abort, col.Query(func(later *Txn) error {
+		assert.NoError(t, col.Query(func(earlier *Txn) error {
+			assert.NoError(t, earlier.InsertKey("A", write("first")))
+			assert.True(t, col.DeleteAt(0))
+			// Reserve the same slot before the earlier insert commits.
+			return later.InsertKey("C", write("later"))
+		}))
+		return abort
+	}))
+
+	assert.Equal(t, 1, col.Count())
+	assert.NoError(t, col.InsertKey("D", write("next")))
+	assert.NoError(t, col.QueryKey("A", func(r Row) error {
+		key, _ := r.Key()
+		value, _ := r.String("value")
+		assert.Equal(t, "A", key)
+		assert.Equal(t, "first", value)
+		return nil
+	}))
+}
+
+func TestRollbackAfterDisplacedCallback(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	noop := func(Row) error { return nil }
+	abort := fmt.Errorf("abort later insert")
+	assert.Equal(t, abort, col.Query(func(later *Txn) error {
+		assert.NoError(t, col.Query(func(earlier *Txn) error {
+			idx, err := earlier.Insert(noop)
+			assert.NoError(t, err)
+			assert.True(t, col.DeleteAt(idx))
+
+			// Force a delete between a second callback failing and free.
+			assert.Equal(t, idx, col.next(earlier))
+			earlier.bufferFor(rowColumn).PutOperation(commit.Insert, idx)
+			assert.True(t, col.DeleteAt(idx))
+			reused, err := later.Insert(noop)
+			assert.Equal(t, idx, reused)
+			col.free(idx, earlier)
+			return err
+		}))
+		return abort
+	}))
+	// The failed callback must not cancel the first successful insert.
+	assert.Equal(t, 1, col.Count())
+}
+
 func TestUnkeyedInsert(t *testing.T) {
 	col := NewCollection()
 	assert.NoError(t, col.CreateColumn("key", ForKey()))
